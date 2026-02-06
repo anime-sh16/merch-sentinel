@@ -12,3 +12,9 @@ wheels/
 .env
 
 tests/*.ipynb
+
+# Mac Junk
+.DS_Store
+
+# Playwright Cache (if local)
+/test-results/

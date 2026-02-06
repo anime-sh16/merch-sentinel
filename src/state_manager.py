@@ -8,25 +8,39 @@ load_dotenv()
 
 # Initialize DynamoDB
 dynamodb = boto3.resource('dynamodb', region_name=os.getenv('AWS_DEFAULT_REGION'))
-TABLE_NAME = "MerchSentinelState"
+TABLE_NAME = os.getenv("TABLE_NAME")
+
+def get_dynamo_resource():
+    region = os.getenv('AWS_DEFAULT_REGION', 'ap-northeast-1')
+    return boto3.resource('dynamodb', region_name=region)
 
 def get_last_state(url):
-    """Returns: (hash_string, last_checked_timestamp) or (None, None)"""
-    table = dynamodb.Table(TABLE_NAME)
+    """
+    Retrieves the last known hash.
+    Returns: (hash_string, last_checked_timestamp)
+    """
     try:
+        dynamodb = get_dynamo_resource()
+        table = dynamodb.Table(TABLE_NAME)
         response = table.get_item(Key={'url': url})
         item = response.get('Item')
+        
         if item:
             return item.get('content_hash'), item.get('last_checked')
         return None, None
+        
     except ClientError as e:
-        print(f"❌ DynamoDB Error: {e.response['Error']['Message']}")
+        print(f"❌ DynamoDB Read Error: {e.response['Error']['Message']}")
+        return None, None
+    except Exception as e:
+        print(f"❌ DB Connection Error: {e}")
         return None, None
 
 def save_state(url, content_hash):
     """Updates the hash for a URL."""
-    table = dynamodb.Table(TABLE_NAME)
     try:
+        dynamodb = get_dynamo_resource()
+        table = dynamodb.Table(TABLE_NAME)
         table.put_item(
             Item={
                 'url': url,
@@ -36,4 +50,4 @@ def save_state(url, content_hash):
         )
         print(f"💾 State saved for {url}")
     except ClientError as e:
-        print(f"❌ Failed to save state: {e.response['Error']['Message']}")
+        print(f"❌ DynamoDB Write Error: {e.response['Error']['Message']}")

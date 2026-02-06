@@ -10,7 +10,8 @@ from pydantic import BaseModel, Field
 from google import genai
 from google.genai import types
 from playwright.sync_api import sync_playwright
-from state_manager import get_last_state, save_state
+from src.logger import logger
+from src.config import DECOMPOSE_TAGS, GEMINI_MODEL, GEMINI_TEMP
 
 load_dotenv()
 
@@ -24,24 +25,25 @@ SITE_PROFILES = {
     }
 }
 
-decompose_tags = ["script", "style", "meta", "noscript", "footer", "header", "nav", "form", "input"]
 
 class MerchResponse(BaseModel):
     is_drop: bool = Field(description="Is there a drop for the J. Cole's 'The Fall Off' album clothing merch?")
     name: str = Field(description="Name of the merchandise if there is a drop.")
     reason: str = Field(description="Reason yo think it is the relevant drop.")
 
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL")
-
-client = genai.Client(api_key=GEMINI_API_KEY)
+def get_gemini_client():
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        logger.error("GEMINI_API_KEY not found in environment.")
+        return None
+    return genai.Client(api_key=api_key)
 
 def fetch_with_browser(url):
     """
     Launches a headless browser to handle lazy loading.
     Scrolls down to trigger content load.
     """
-    print(f"🎭 Launching Headless Browser for {url}...")
+    logger.info(f"🎭 Launching Headless Browser for {url}...")
     try:
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True)
@@ -61,13 +63,13 @@ def fetch_with_browser(url):
             
             # Clean up
             soup = BeautifulSoup(content, "html.parser")
-            for tag in soup(decompose_tags):
+            for tag in soup(DECOMPOSE_TAGS):
                 tag.decompose()
                 
             return soup.get_text(separator="\n", strip=True)
             
     except Exception as e:
-        print(f"❌ Browser Error: {e}")
+        logger.error(f"❌ Browser Error: {e}")
         return None
 
 def fetch_shopify_json(base_url, limit=250):
@@ -75,11 +77,15 @@ def fetch_shopify_json(base_url, limit=250):
     Fetches product data directly from Shopify's hidden API.
     Returns a clean string summary of available products.
     """
+    if "www.shop.dreamville.com" in base_url:
+        base_url = base_url.replace("www.shop", "shop")
+        
     api_url = f"{base_url.rstrip('/')}/products.json?limit={limit}"
-    print(f"🕵️ Intercepting API: {api_url}")
+    logger.info(f"🕵️ Intercepting API: {api_url}")
     
     try:
-        r = requests.get(api_url, timeout=10, headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/237.84.2.178 Safari/537.36"})
+        ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        r = requests.get(api_url, timeout=10, headers={"User-Agent": ua})
         r.raise_for_status()
         data = r.json()
         
@@ -99,18 +105,16 @@ def fetch_shopify_json(base_url, limit=250):
         return "\n".join(products_summary)
         
     except Exception as e:
-        print(f"⚠️ Shopify JSON failed ({e}), falling back to HTML...")
+        logger.warning(f"⚠️ Shopify JSON failed ({e})")
         return None
 
 def fetch_and_canonicalize(url):
     """
     Universal content extractor for MerchSentinel.
     """
-    ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/237.84.2.178 Safari/537.36"
     
     try:
-        domain = urlparse(url).netloc
-        profile_key = domain if domain in SITE_PROFILES else f"www.{domain}"
+        profile_key = urlparse(url).netloc
         profile = SITE_PROFILES.get(profile_key, {})
         
         clean_text = ""
@@ -118,7 +122,7 @@ def fetch_and_canonicalize(url):
         
         # STRATEGY 1: SHOPIFY JSON
         if strategy == "shopify_json":
-            base_url = f"{urlparse(url).scheme}://{domain}"
+            base_url = f"{urlparse(url).scheme}://{profile_key}"
             clean_text = fetch_shopify_json(base_url)
         
         # STRATEGY 2: BROWSER (For Lazy Loading)
@@ -127,34 +131,27 @@ def fetch_and_canonicalize(url):
             
         # STRATEGY 3: HTML
         else:
+            ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/237.84.2.178 Safari/537.36"
+            
             response = requests.get(url, headers={"User-Agent": ua}, timeout=15)
             response.raise_for_status()
             soup = BeautifulSoup(response.text, "html.parser")
 
             # Remove noise
-            for tag in soup(decompose_tags):
+            for tag in soup(DECOMPOSE_TAGS):
                 tag.decompose()
 
-            # --- Determine site profile ---
-            domain = urlparse(url).netloc
-            clean_text = ""
-            element = soup.select("body")
-            
-            if element:
-                print(f"[Extractor] Using site profile for {domain}")
-                clean_text = element.get_text(separator="\n", strip=True)
-            else:
-                print(f"[Extractor] No matches for selectors on {domain}, fallback to body text")
+            clean_text = soup.get_text(separator="\n", strip=True)
         
-            if not clean_text:
-                clean_text = soup.get_text(separator="\n", strip=True)
+        if not clean_text:
+            return None, None
 
         # --- Hash ---
         content_hash = hashlib.md5(clean_text.encode("utf-8")).hexdigest()
         return clean_text.strip(), content_hash
 
     except Exception as e:
-        print(f"[Fetcher] Error fetching {url}: {e}")
+        logger.error(f"[Fetcher] Error fetching {url}: {e}")
         return None, None
 
 def get_gemini_response(sys_inst, content):
@@ -164,7 +161,7 @@ def get_gemini_response(sys_inst, content):
     
     try:
         response = client.models.generate_content(
-            model="gemini-2.5-flash",
+            model=MODEL_NAME,
             contents=content,
             config=types.GenerateContentConfig(
                 system_instruction=sys_inst,
@@ -183,11 +180,11 @@ def analyze_with_llm(text, site):
     """
     Analyze text with LLM.
     """
-    print("Analyzing with Gemini about {site}...")
+    logger.info(f"Analyzing with Gemini about {site} with {GEMINI_MODEL}...")
     
-    truncated_text = text
-    with open("temp.txt", "w") as f:
-        f.write(truncated_text)
+    client = get_gemini_client()
+    if not client:
+        return None
     
     prompt = f"""You are a shopping assistant monitoring a website.
     Your Goal: Determine if OFFICIAL CLOTHING, especially Tees and Hoodies, merchandise for J. Cole's new album 'The Fall Off' is available to buy. Ignore the other Dreamville and partner merchandise.
@@ -206,13 +203,22 @@ def analyze_with_llm(text, site):
     """
     
     try:
-        output = get_gemini_response(prompt, truncated_text)
-        print(f"JSON Object: {output}")
+        response = client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=text,
+            config=types.GenerateContentConfig(
+                system_instruction=prompt,
+                temperature=0.2,
+                response_mime_type="application/json",
+                response_schema=MerchResponse,
+                thinking_config=types.ThinkingConfig(thinking_budget=0)
+            )
+        )
             
-        return output
+        return response.parsed.model_dump()
        
     except Exception as e:
-        print(f"Error generating response from gemini: {e}")
+        logger.error(f"Error generating response from gemini: {e}")
         return {
             "is_drop": False,
             "name": "N/A",
@@ -223,13 +229,17 @@ def send_discord_alert(site_name, url, item_name, reason):
     """
     Send a Discord alert.
     """
+    webhook_url = os.getenv("DISCORD_WEBHOOK_URL")
+    if not webhook_url:
+        logger.error("DISCORD_WEBHOOK_URL not set.")
+        return
+    
     data = {
-        "content": f"🚨🚨🚨🚨 **MERCH ALERT**: *{site_name}*\nItem Name: _{item_name}_\nReason: {reason}\nLink: {url}"
+        "content": f"🚨 **MERCH DROP CONFIRMED** 🚨\n\n**Site:** {site_name}\n**Item:** {item_name}\n**Reason:** {reason}\n**Link:** {url} \n\n@everyone"
     }
     
     try:
-        response = requests.post(DISCORD_WEBHOOK_URL, json=data)
-        response.raise_for_status()
-        print("Discord alert sent successfully.")
+        requests.post(webhook_url, json=data)
+        logger.info("✅ Discord alert sent.")
     except Exception as e:
-        print(f"Error sending Discord alert: {e}")
+        logger.error(f"Discord Error: {e}")
