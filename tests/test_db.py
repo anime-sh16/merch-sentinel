@@ -17,11 +17,11 @@ try:
     
     # Try a quick write
     table.put_item(Item={'url': 'test-connection', 'status': 'working'})
-    print(f"✅ Write Successful!")
+    print("✅ Write Successful!")
     
     # Clean up
     table.delete_item(Key={'url': 'test-connection'})
-    print(f"✅ Delete Successful!")
+    print("✅ Delete Successful!")
 
 except Exception as e:
     print(f"❌ Error: {e}")

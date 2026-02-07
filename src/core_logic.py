@@ -11,7 +11,7 @@ from google import genai
 from google.genai import types
 from playwright.sync_api import sync_playwright
 from src.logger import logger
-from src.config import DECOMPOSE_TAGS, GEMINI_MODEL, GEMINI_TEMP
+from src.config import DECOMPOSE_TAGS, GEMINI_MODEL
 
 load_dotenv()
 
@@ -42,26 +42,47 @@ def fetch_with_browser(url):
     """
     Launches a headless browser to handle lazy loading.
     Scrolls down to trigger content load.
+    Sync version for AWS Lambda compatibility.
     """
     logger.info(f"🎭 Launching Headless Browser for {url}...")
     try:
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            page = browser.new_page()
+            # ✅ FIX: Removed 'await' because we are using sync_playwright
+            browser = p.chromium.launch(
+                headless=True,
+                args=[
+                    "--no-sandbox",
+                    "--disable-setuid-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--disable-gpu",
+                    "--no-zygote",
+                    "--single-process",
+                    "--disable-extensions"
+                ]
+            )
             
-            # Set viewport
-            page.set_viewport_size({"width": 1280, "height": 800})
-            page.goto(url, timeout=30000, wait_until="networkidle")
+            # Create a context to ensure consistent viewport/UA
+            context = browser.new_context(
+                viewport={"width": 1280, "height": 800},
+                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
+            )
+            context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
+            page = context.new_page()
             
-            # Scroll down
+            # Go to page
+            page.goto(url, timeout=60000, wait_until="domcontentloaded")
+            
+            # Scroll down to trigger lazy loading
             page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-            time.sleep(2) # Give the JS a moment to fetch data
+            time.sleep(10) # Give the JS a moment to fetch data
             
             # Extract content
             content = page.content()
+            
+            # Cleanup
             browser.close()
             
-            # Clean up
+            # Parse HTML
             soup = BeautifulSoup(content, "html.parser")
             for tag in soup(DECOMPOSE_TAGS):
                 tag.decompose()
@@ -77,8 +98,8 @@ def fetch_shopify_json(base_url, limit=250):
     Fetches product data directly from Shopify's hidden API.
     Returns a clean string summary of available products.
     """
-    if "www.shop.dreamville.com" in base_url:
-        base_url = base_url.replace("www.shop", "shop")
+    if "shop.dreamville.com" in base_url:
+        base_url = "https://shop.dreamville.com"
         
     api_url = f"{base_url.rstrip('/')}/products.json?limit={limit}"
     logger.info(f"🕵️ Intercepting API: {api_url}")
@@ -96,6 +117,7 @@ def fetch_shopify_json(base_url, limit=250):
             product_type = product.get('product_type', '')
             tags = product.get('tags', [])
             variants = product.get('variants', [])
+            price = " - "
             if variants:
                 price = variants[0].get('price', " - ")
             
@@ -112,27 +134,30 @@ def fetch_and_canonicalize(url):
     """
     Universal content extractor for MerchSentinel.
     """
-    
     try:
-        profile_key = urlparse(url).netloc
-        profile = SITE_PROFILES.get(profile_key, {})
+        parsed = urlparse(url)
         
+        # Determine strategy based on domain
+        strategy = "html" # default
+        if "shop.dreamville.com" in parsed.netloc:
+             strategy = "shopify_json"
+        elif "thefalloff.com" in parsed.netloc:
+             strategy = "browser_dynamic"
+
         clean_text = ""
-        strategy = profile.get("strategy")
         
         # STRATEGY 1: SHOPIFY JSON
         if strategy == "shopify_json":
-            base_url = f"{urlparse(url).scheme}://{profile_key}"
+            base_url = f"{parsed.scheme}://{parsed.netloc}"
             clean_text = fetch_shopify_json(base_url)
         
         # STRATEGY 2: BROWSER (For Lazy Loading)
         elif strategy == "browser_dynamic":
             clean_text = fetch_with_browser(url)
             
-        # STRATEGY 3: HTML
+        # STRATEGY 3: HTML (Fallback)
         else:
-            ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/237.84.2.178 Safari/537.36"
-            
+            ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
             response = requests.get(url, headers={"User-Agent": ua}, timeout=15)
             response.raise_for_status()
             soup = BeautifulSoup(response.text, "html.parser")
@@ -154,27 +179,6 @@ def fetch_and_canonicalize(url):
         logger.error(f"[Fetcher] Error fetching {url}: {e}")
         return None, None
 
-def get_gemini_response(sys_inst, content):
-    """
-    Send text to gemini api.
-    """
-    
-    try:
-        response = client.models.generate_content(
-            model=MODEL_NAME,
-            contents=content,
-            config=types.GenerateContentConfig(
-                system_instruction=sys_inst,
-                temperature=0.2,
-                response_mime_type="application/json",
-                response_schema=MerchResponse,
-                thinking_config=types.ThinkingConfig(thinking_budget=0)
-            )
-        )
-        return response.parsed.model_dump()
-    except Exception as e:
-        print(f"Error getting Gemini response: {e}")
-        return None
 
 def analyze_with_llm(text, site):
     """
@@ -186,7 +190,7 @@ def analyze_with_llm(text, site):
     if not client:
         return None
     
-    prompt = f"""You are a shopping assistant monitoring a website.
+    prompt = """You are a shopping assistant monitoring a website.
     Your Goal: Determine if OFFICIAL CLOTHING, especially Tees and Hoodies, merchandise for J. Cole's new album 'The Fall Off' is available to buy. Ignore the other Dreamville and partner merchandise.
     
     Rules:
@@ -195,11 +199,11 @@ def analyze_with_llm(text, site):
     - Return ONLY a JSON object. Do not write any other text.
     
     JSON Format:
-    {{
+    {
         "is_drop": true/false,
         "name": "name of the merchandise",
         "reason": "short explanation why you think this item is the item you're looking for."
-    }}
+    }
     """
     
     try:
@@ -215,7 +219,11 @@ def analyze_with_llm(text, site):
             )
         )
             
-        return response.parsed.model_dump()
+        if hasattr(response, 'parsed') and response.parsed:
+             return response.parsed.model_dump()
+        else:
+             logger.warning("Gemini response parsed object is empty.")
+             return json.loads(response.text)
        
     except Exception as e:
         logger.error(f"Error generating response from gemini: {e}")
