@@ -3,6 +3,7 @@ import os
 from botocore.exceptions import ClientError
 from datetime import datetime
 from dotenv import load_dotenv
+from src.logger import logger
 
 load_dotenv()
 
@@ -30,10 +31,10 @@ def get_last_state(url):
         return None, None
         
     except ClientError as e:
-        print(f"❌ DynamoDB Read Error: {e.response['Error']['Message']}")
+        logger.error(f"❌ DynamoDB Read Error: {e.response['Error']['Message']}")
         return None, None
     except Exception as e:
-        print(f"❌ DB Connection Error: {e}")
+        logger.error(f"❌ DB Connection Error: {e}")
         return None, None
 
 def save_state(url, content_hash):
@@ -48,6 +49,6 @@ def save_state(url, content_hash):
                 'last_checked': datetime.now().isoformat()
             }
         )
-        print(f"💾 State saved for {url}")
+        logger.info(f"State saved for {url}")
     except ClientError as e:
-        print(f"❌ DynamoDB Write Error: {e.response['Error']['Message']}")
+        logger.error(f"❌ DynamoDB Write Error: {e.response['Error']['Message']}")

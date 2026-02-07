@@ -6,30 +6,14 @@ import time
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 from urllib.parse import urlparse
-from pydantic import BaseModel, Field
+from src.response_model import MerchResponse
 from google import genai
 from google.genai import types
 from playwright.sync_api import sync_playwright
 from src.logger import logger
-from src.config import DECOMPOSE_TAGS, GEMINI_MODEL
+from src.config import DECOMPOSE_TAGS, GEMINI_MODEL, ANALYSIS_PROMPT, SITE_PROFILES
 
 load_dotenv()
-
-SITE_PROFILES = {
-    "shop.dreamville.com": {
-        "strategy": "shopify_json",
-    },
-    "www.thefalloff.com": {
-        "strategy": "browser_dynamic",
-        "selectors": ["body"], 
-    }
-}
-
-
-class MerchResponse(BaseModel):
-    is_drop: bool = Field(description="Is there a drop for the J. Cole's 'The Fall Off' album clothing merch?")
-    name: str = Field(description="Name of the merchandise if there is a drop.")
-    reason: str = Field(description="Reason yo think it is the relevant drop.")
 
 def get_gemini_client():
     api_key = os.getenv("GEMINI_API_KEY")
@@ -44,10 +28,9 @@ def fetch_with_browser(url):
     Scrolls down to trigger content load.
     Sync version for AWS Lambda compatibility.
     """
-    logger.info(f"🎭 Launching Headless Browser for {url}...")
+    logger.info(f"Launching Headless Browser for {url}...")
     try:
         with sync_playwright() as p:
-            # ✅ FIX: Removed 'await' because we are using sync_playwright
             browser = p.chromium.launch(
                 headless=True,
                 args=[
@@ -61,7 +44,6 @@ def fetch_with_browser(url):
                 ]
             )
             
-            # Create a context to ensure consistent viewport/UA
             context = browser.new_context(
                 viewport={"width": 1280, "height": 800},
                 user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
@@ -102,7 +84,7 @@ def fetch_shopify_json(base_url, limit=250):
         base_url = "https://shop.dreamville.com"
         
     api_url = f"{base_url.rstrip('/')}/products.json?limit={limit}"
-    logger.info(f"🕵️ Intercepting API: {api_url}")
+    logger.info(f"Intercepting API: {api_url}")
     
     try:
         ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
@@ -137,12 +119,11 @@ def fetch_and_canonicalize(url):
     try:
         parsed = urlparse(url)
         
+        
         # Determine strategy based on domain
         strategy = "html" # default
-        if "shop.dreamville.com" in parsed.netloc:
-             strategy = "shopify_json"
-        elif "thefalloff.com" in parsed.netloc:
-             strategy = "browser_dynamic"
+        if parsed.netloc in SITE_PROFILES.keys:
+            strategy = SITE_PROFILES[parsed.netloc].get("strategy", "html")
 
         clean_text = ""
         
@@ -190,28 +171,12 @@ def analyze_with_llm(text, site):
     if not client:
         return None
     
-    prompt = """You are a shopping assistant monitoring a website.
-    Your Goal: Determine if OFFICIAL CLOTHING, especially Tees and Hoodies, merchandise for J. Cole's new album 'The Fall Off' is available to buy. Ignore the other Dreamville and partner merchandise.
-    
-    Rules:
-    - Ignore "Coming Soon", "Sign up", or "Digital Album".
-    - Look for "Add to Cart", prices, or "Sold Out" (which implies it WAS there).
-    - Return ONLY a JSON object. Do not write any other text.
-    
-    JSON Format:
-    {
-        "is_drop": true/false,
-        "name": "name of the merchandise",
-        "reason": "short explanation why you think this item is the item you're looking for."
-    }
-    """
-    
     try:
         response = client.models.generate_content(
             model=GEMINI_MODEL,
             contents=text,
             config=types.GenerateContentConfig(
-                system_instruction=prompt,
+                system_instruction=ANALYSIS_PROMPT,
                 temperature=0.2,
                 response_mime_type="application/json",
                 response_schema=MerchResponse,
@@ -248,6 +213,6 @@ def send_discord_alert(site_name, url, item_name, reason):
     
     try:
         requests.post(webhook_url, json=data)
-        logger.info("✅ Discord alert sent.")
+        logger.info("Discord alert sent.")
     except Exception as e:
         logger.error(f"Discord Error: {e}")
